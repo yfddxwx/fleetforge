@@ -135,8 +135,24 @@ export class SessionRunner {
       };
     }
 
-    const detect = await driver.detect();
+    let detect;
+    try {
+      detect = await driver.detect();
+    } catch (error) {
+      if (this.stopped) return abort("runner stopped during detect");
+      if (!this.ownsRunningTask(sessionId, task.id)) {
+        this.completeCancelledStart(sessionId);
+        return abort("task cancelled before spawn");
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.finalize(sessionId, task.id, "failed", null, message);
+      return { ...abort(message), status: "failed" };
+    }
     if (this.stopped) return abort("runner stopped during detect");
+    if (!this.ownsRunningTask(sessionId, task.id)) {
+      this.completeCancelledStart(sessionId);
+      return abort("task cancelled before spawn");
+    }
     if (!detect.installed) {
       const error = new DriverNotInstalledError(driver.id, detect.hint ?? "not found");
       this.finalize(sessionId, task.id, "failed", null, error.message);
@@ -179,9 +195,11 @@ export class SessionRunner {
     let lastCompleted: { status: "completed" | "failed" | "cancelled"; error: string | null } | null = null;
     let lastLog: string | null = null;
 
+    const exited = session.whenExit();
+    let exit;
     try {
       for await (const body of session.events) {
-        if (this.stopped) break; // teardown: stop persisting into a closing DB
+        if (this.stopped || !this.ownsRunningTask(sessionId, task.id)) break; // teardown: stop persisting into a closing DB
         const envelope = this.ingestor.ingest(sessionId, body);
         options.onEvent?.(envelope);
         if (envelope.kind === "session.completed") {
@@ -194,7 +212,8 @@ export class SessionRunner {
           if (text) lastLog = text;
         }
       }
-      if (!this.stopped) {
+      if (!this.stopped) exit = await exited;
+      if (!this.stopped && this.ownsRunningTask(sessionId, task.id)) {
         this.store.sessions.heartbeat(sessionId);
         const externalRef = session.externalRef?.() ?? null;
         if (externalRef) this.store.sessions.setExternalRef(sessionId, externalRef);
@@ -205,14 +224,14 @@ export class SessionRunner {
       this.active.delete(sessionId);
     }
 
-    if (this.stopped) {
+    if (this.stopped || !exit || !this.ownsRunningTask(sessionId, task.id)) {
+      this.cancelled.delete(sessionId);
       // DB is closing after a crash-sim stop: don't write final state; the
       // orphan's session row is reconciled by the next server's recover().
       return abort("runner stopped mid-session");
     }
 
-    const exit = await session.whenExit();
-    const wasCancelled = this.cancelled.has(sessionId) || lastCompleted?.status === "cancelled";
+    const wasCancelled = this.cancelled.delete(sessionId) || lastCompleted?.status === "cancelled";
 
     let status: "completed" | "failed" | "cancelled";
     if (wasCancelled) {
@@ -242,6 +261,19 @@ export class SessionRunner {
     return { sessionId, status, exitCode: exit.code, error, costUsd: cost, externalRef: session.externalRef?.() ?? null };
   }
 
+  private completeCancelledStart(sessionId: string): void {
+    if (this.store.sessions.get(sessionId)?.status === "starting") {
+      this.store.sessions.complete(sessionId, { status: "cancelled", exitCode: null, endedAt: Date.now() });
+    }
+  }
+
+  private ownsRunningTask(sessionId: string, taskId: string): boolean {
+    const task = this.store.tasks.get(taskId);
+    const session = this.store.sessions.get(sessionId);
+    return task?.sessionId === sessionId && task.status === "running" &&
+      (session?.status === "starting" || session?.status === "running");
+  }
+
   private finalize(
     sessionId: string,
     taskId: string,
@@ -249,18 +281,20 @@ export class SessionRunner {
     exitCode: number | null,
     error: string | null,
   ): void {
-    this.store.sessions.complete(sessionId, {
-      status,
-      exitCode,
-      endedAt: Date.now(),
-    });
-    const taskStatus: Task["status"] =
-      status === "completed" ? "review" : status === "cancelled" ? "cancelled" : "failed";
-    this.store.tasks.update(taskId, {
-      status: taskStatus,
-      exitCode,
-      error,
-      finishedAt: Date.now(),
+    this.store.transaction(() => {
+      this.store.sessions.complete(sessionId, {
+        status,
+        exitCode,
+        endedAt: Date.now(),
+      });
+      const taskStatus: Task["status"] =
+        status === "completed" ? "review" : status === "cancelled" ? "cancelled" : "failed";
+      this.store.tasks.update(taskId, {
+        status: taskStatus,
+        exitCode,
+        error,
+        finishedAt: Date.now(),
+      });
     });
   }
 }

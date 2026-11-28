@@ -2,7 +2,7 @@ import type { DriverRegistry } from "@fleetforge/drivers";
 import { isPidAlive } from "@fleetforge/drivers";
 import type { Task } from "@fleetforge/schema";
 import type { FleetStore } from "@fleetforge/store";
-import { WorktreeManager, WorktreeError } from "@fleetforge/worktree";
+import { WorktreeManager } from "@fleetforge/worktree";
 import { killPidTree } from "./kill-pid.js";
 import { snapshotDescendants } from "./process-tree.js";
 import { SessionRunner, type RunResult } from "./runner.js";
@@ -48,6 +48,7 @@ export class Scheduler {
   private treeTimer: NodeJS.Timeout | null = null;
   private readonly inflight = new Set<string>();
   private readonly starting = new Set<string>();
+  private readonly preparations = new Set<Promise<unknown>>();
   private readonly onEventCallbacks: Array<(taskId: string, envelope: unknown) => void> = [];
   private kicking = false;
   private kickQueued = false;
@@ -94,8 +95,14 @@ export class Scheduler {
       await this.runner.cancel(task.sessionId);
       return; // runner finalizes task state on session end
     }
-    this.store.tasks.update(taskId, { status: "cancelled", finishedAt: Date.now() });
-    this.store.locks.releaseByTask(taskId);
+    this.store.transaction(() => {
+      const finishedAt = Date.now();
+      if (task.sessionId && this.store.sessions.get(task.sessionId)?.status === "starting") {
+        this.store.sessions.complete(task.sessionId, { status: "cancelled", exitCode: null, endedAt: finishedAt });
+      }
+      this.store.tasks.update(taskId, { status: "cancelled", finishedAt });
+      this.store.locks.releaseByTask(taskId);
+    });
   }
 
   /**
@@ -152,9 +159,7 @@ export class Scheduler {
   async stop(options: { killChildren: boolean }): Promise<void> {
     this.stopped = true;
     this.stopWatchdog();
-    // let an in-flight kick loop observe the flag
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await this.runner.stop(options.killChildren);
+    await Promise.allSettled([this.runner.stop(options.killChildren), ...this.preparations]);
   }
 
   /** Apply concurrency-limit changes from the settings page immediately. */
@@ -166,7 +171,7 @@ export class Scheduler {
 
   /** Tasks already running plus tasks currently being prepared. */
   private effectiveRunning(): number {
-    return this.store.tasks.list({ status: "running" }).length + this.starting.size;
+    return this.store.tasks.list({ status: "running" }).filter((task) => !this.starting.has(task.id)).length + this.starting.size;
   }
 
   private effectiveRunningForRepo(repoPath: string): number {
@@ -185,27 +190,23 @@ export class Scheduler {
     try {
       let prepared = task;
       if (!task.worktreePath || !task.branch) {
+        const preparation = this.worktrees.create({
+          taskId: task.id,
+          title: task.title,
+          repoPath: task.repoPath,
+          baseBranch: task.baseBranch,
+        });
+        this.preparations.add(preparation);
         try {
-          const handle = await this.worktrees.create({
-            taskId: task.id,
-            title: task.title,
-            repoPath: task.repoPath,
-            baseBranch: task.baseBranch,
-          });
+          const handle = await preparation;
           this.store.tasks.update(task.id, { worktreePath: handle.path, branch: handle.branch });
           prepared = this.store.tasks.require(task.id);
-        } catch (error) {
-          if (error instanceof WorktreeError && (error.code === "no-commits" || error.code === "base-missing")) {
-            this.store.tasks.update(task.id, {
-              status: "failed",
-              error: error.message,
-              finishedAt: Date.now(),
-            });
-            return;
-          }
-          throw error;
+        } finally {
+          this.preparations.delete(preparation);
         }
       }
+      if (this.stopped) return;
+      if (this.store.tasks.get(task.id)?.status !== "queued") return;
       const lock = this.store.locks.acquire({
         worktreePath: prepared.worktreePath as string,
         branch: prepared.branch as string,
@@ -231,7 +232,8 @@ export class Scheduler {
       });
       this.finalizeAfterRun(prepared, result);
     } catch (error) {
-      if (!this.stopped) {
+      const current = this.stopped ? null : this.store.tasks.get(task.id);
+      if (current?.status === "queued" || current?.status === "running") {
         const message = error instanceof Error ? error.message : String(error);
         this.store.tasks.update(task.id, { status: "failed", error: message, finishedAt: Date.now() });
         this.store.locks.releaseByTask(task.id);
@@ -246,6 +248,8 @@ export class Scheduler {
   /** Crash restart policy: requeue while attempts remain, else mark failed. */
   private finalizeAfterRun(task: Task, result: RunResult): void {
     if (this.stopped) return;
+    const current = this.store.tasks.get(task.id);
+    if (current?.sessionId !== result.sessionId || this.store.sessions.get(result.sessionId)?.status === "orphan-killed") return;
     this.store.locks.releaseByTask(task.id);
     if (result.status === "failed" && task.attempt < task.maxAttempts) {
       const attempt = task.attempt + 1;
@@ -267,14 +271,17 @@ export class Scheduler {
     const now = Date.now();
     const reaped: string[] = [];
     for (const session of this.store.sessions.listByStatus("running")) {
-      if (now - session.heartbeatAt < this.options.heartbeatTimeoutMs) continue;
-      await this.reapSession(session);
+      const current = this.store.sessions.get(session.id);
+      if (current?.status !== "running" || now - current.heartbeatAt < this.options.heartbeatTimeoutMs) continue;
       this.store.sessions.complete(session.id, {
         status: "orphan-killed",
         exitCode: null,
         endedAt: now,
       });
+      await this.reapSession(session);
+      if (this.stopped) return reaped;
       const task = this.store.tasks.get(session.taskId);
+      if (task?.sessionId !== session.id || task.status !== "running") continue;
       this.store.tasks.update(session.taskId, {
         status: "failed",
         error: `heartbeat stale >${this.options.heartbeatTimeoutMs}ms; session reaped`,
@@ -362,16 +369,23 @@ export class Scheduler {
     const reaped: string[] = [];
     const requeued: string[] = [];
     const failed: string[] = [];
-    for (const session of this.store.sessions.listByStatus("running")) {
-      await this.reapSession(session);
+    const runningTasks = this.store.tasks.list({ status: "running" });
+    const runningSessionIds = new Set(runningTasks.map((task) => task.sessionId));
+    const sessionsToRecover = [
+      ...this.store.sessions.listByStatus("running"),
+      ...this.store.sessions.listByStatus("starting"),
+      ...this.store.sessions.listByStatus("orphan-killed").filter((session) => runningSessionIds.has(session.id)),
+    ];
+    for (const session of sessionsToRecover) {
       this.store.sessions.complete(session.id, {
         status: "orphan-killed",
         exitCode: null,
         endedAt: Date.now(),
       });
+      await this.reapSession(session);
       reaped.push(session.id);
     }
-    for (const task of this.store.tasks.list({ status: "running" })) {
+    for (const task of runningTasks) {
       if (task.attempt < task.maxAttempts) {
         this.store.tasks.update(task.id, { status: "queued", attempt: task.attempt + 1 });
         requeued.push(task.id);

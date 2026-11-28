@@ -21,8 +21,7 @@
     "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@fleetforge/schema": "workspace:*",
-    "@fleetforge/cli": "workspace:*"
+    "@fleetforge/schema": "workspace:*"
   },
   "devDependencies": {
     "vitest": "^3.0.5",

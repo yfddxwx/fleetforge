@@ -144,6 +144,15 @@ describe("FleetServer REST + WS", () => {
       expect(events.at(-1)?.kind).toBe("session.completed");
       expect(events.map((e) => e.kind)).toContain("file.changed");
 
+      const { sessionIds } = await api<{ sessionIds: string[] }>("GET", `/api/tasks/${taskId}/sessions`);
+      expect(sessionIds).toHaveLength(1);
+      const cursor = new URLSearchParams({ sessionId: sessionIds[0]!, after: "1", limit: "2" });
+      const page = await api<{ events: Array<{ seq: number }> }>("GET", `/api/tasks/${taskId}/events?${cursor}`);
+      expect(page.events.map(({ seq }) => seq)).toEqual([2, 3]);
+      cursor.set("after", "3");
+      const next = await api<{ events: Array<{ seq: number }> }>("GET", `/api/tasks/${taskId}/events?${cursor}`);
+      expect(next.events.map(({ seq }) => seq)).toEqual([4, 5]);
+
       // WS broadcast captured via onFrame
       const eventFrames = frames.filter((f) => f.type === "event");
       expect(eventFrames.length).toBeGreaterThan(0);

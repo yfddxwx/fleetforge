@@ -111,9 +111,6 @@ importers:
 
   packages/drivers:
     dependencies:
-      '@fleetforge/cli':
-        specifier: workspace:*
-        version: link:../cli
       '@fleetforge/schema':
         specifier: workspace:*
         version: link:../schema

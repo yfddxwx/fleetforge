@@ -197,7 +197,7 @@ REST（前缀 `/api`）：`/tasks`（CRUD、dispatch/cancel/merge/discard）、`
 `/settings`、`/doctor`。
 
 WS `/ws`：服务端推 `hello`（快照游标）、`event`（信封）、`task`、`board`、`roster`、
-`notification`；客户端发 `followup`、`ping`。断线重连用 `hello.lastSeq` 续传。
+`notification`；客户端发 `followup`、`ping`。Web 重连后通过任务的会话列表，按各会话的 `seq` 游标分页补回当前任务的事件。
 
 ## 7. 测试与质量基线
 

@@ -49,7 +49,7 @@ pnpm --filter @fleetforge/web dev      # 开发模式（代理到 7700）
 3. 驱动以 CLI 的结构化 JSON 流模式启动 agent（绝不抓终端），
    wire 行经纯函数解析器归一化为统一事件（schema v1）落库并 WebSocket 广播。
 4. 会话结束进入 review：看 diff → dry-run 冲突预检 → 合并（ff/squash/merge，
-   全程不碰任何 checkout）或丢弃（脏工作区强制确认）。
+   基分支已检出时要求工作区干净，并同步更新检出内容）或丢弃（脏工作区强制确认）。
 5. 崩溃自动重启（attempt/maxAttempts），心跳超时的会话按 PID 树收割；
    server 被 kill 后重启会清扫孤儿进程并恢复任务状态。
 

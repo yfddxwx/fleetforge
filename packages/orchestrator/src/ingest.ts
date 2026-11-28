@@ -17,6 +17,13 @@ export class EventIngestor {
 
   ingest(sessionId: string, body: AgentEventBody): EventEnvelope {
     const meta = this.metaFor(sessionId);
+    if (body.kind === "usage") {
+      return this.store.transaction(() => this.persist(sessionId, meta, body));
+    }
+    return this.persist(sessionId, meta, body);
+  }
+
+  private persist(sessionId: string, meta: { taskId: string; driver: string }, body: AgentEventBody): EventEnvelope {
     const envelope = this.store.events.ingest(sessionId, meta.taskId, body);
 
     switch (envelope.kind) {
