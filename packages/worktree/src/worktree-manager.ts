@@ -168,11 +168,11 @@ export class WorktreeManager {
   }
 
   /** All fleet worktrees known to a repo (path + branch). */
-  async list(repoPath: string): Promise<Array<{ path: string; branch: string }>> {
-    const out = await gitOk(repoPath, ["worktree", "list", "--porcelain"]);
+  async list(repoPath: string, options: { all?: boolean } = {}): Promise<Array<{ path: string; branch: string }>> {
+    const out = await gitOk(repoPath, ["worktree", "list", "--porcelain", "-z"]);
     const entries: Array<{ path: string; branch: string }> = [];
     let current: { path: string; branch: string } | null = null;
-    for (const line of out.split("\n")) {
+    for (const line of out.split("\0")) {
       if (line.startsWith("worktree ")) {
         if (current) entries.push(current);
         current = { path: line.slice("worktree ".length), branch: "" };
@@ -186,6 +186,6 @@ export class WorktreeManager {
       }
     }
     if (current) entries.push(current);
-    return entries.filter((entry) => entry.branch.startsWith("fleet/"));
+    return options.all ? entries : entries.filter((entry) => entry.branch.startsWith("fleet/"));
   }
 }

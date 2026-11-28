@@ -26,9 +26,9 @@ export class MergeConflictError extends Error {
 /**
  * Diff generation + merge precheck + merge execution (ADR-0004).
  *
- * Merges never touch any checkout: fast-forwards move the base ref via
- * `update-ref`; squash/merge strategies synthesize the commit in a temporary
- * detached worktree, then move the ref. Conflict precheck runs a real
+ * Squash/merge strategies synthesize a commit in a temporary detached
+ * worktree. Publishing fast-forwards a clean checkout or updates an unchecked
+ * ref with an expected old commit. Conflict precheck runs a real
  * three-way `merge-tree --write-tree` (dry-run by construction).
  */
 export class Reviewer {
@@ -112,12 +112,16 @@ export class Reviewer {
 
   /** Real three-way dry-run: `git merge-tree --write-tree base branch`. */
   async precheck(spec: ReviewSpec): Promise<{ mergeable: boolean; conflicts: string[] }> {
-    const result = await git(spec.repoPath, [
+    return this.precheckCommits(spec.repoPath, spec.baseBranch, spec.branch);
+  }
+
+  private async precheckCommits(repo: string, base: string, head: string): Promise<{ mergeable: boolean; conflicts: string[] }> {
+    const result = await git(repo, [
       "merge-tree",
       "--write-tree",
       "--name-only",
-      spec.baseBranch,
-      spec.branch,
+      base,
+      head,
     ]);
     if (result.ok) {
       return { mergeable: true, conflicts: [] };
@@ -142,7 +146,11 @@ export class Reviewer {
    * Throws MergeConflictError with conflicting paths on a failed precheck.
    */
   async merge(spec: ReviewSpec, strategy: MergeStrategy, options: { dryRun: boolean; message?: string }): Promise<{ merged: boolean; strategy: MergeStrategy; dryRun: boolean; commit: string | null; conflicts: string[] }> {
-    const precheck = await this.precheck(spec);
+    const repo = spec.repoPath;
+    const baseRef = `refs/heads/${spec.baseBranch}`;
+    const baseHead = (await gitOk(repo, ["rev-parse", "--verify", baseRef])).trim();
+    const branchHead = (await gitOk(repo, ["rev-parse", "--verify", `refs/heads/${spec.branch}`])).trim();
+    const precheck = await this.precheckCommits(repo, baseHead, branchHead);
     if (!precheck.mergeable) {
       throw new MergeConflictError(
         `conflicts between ${spec.branch} and ${spec.baseBranch}: ${precheck.conflicts.join(", ")}`,
@@ -153,34 +161,26 @@ export class Reviewer {
       return { merged: false, strategy, dryRun: true, commit: null, conflicts: [] };
     }
 
-    const repo = spec.repoPath;
-    const branchHead = (await gitOk(repo, ["rev-parse", spec.branch])).trim();
-    // Record whether the main worktree can be fast-forwarded in place
-    // (clean and on the base branch) BEFORE moving the ref — after update-ref
-    // the status would show phantom deletions.
-    const syncable = await this.mainWorktreeSyncable(repo, spec.baseBranch);
-
     if (strategy === "ff") {
-      const isAncestor = await git(repo, ["merge-base", "--is-ancestor", spec.baseBranch, spec.branch]);
+      const isAncestor = await git(repo, ["merge-base", "--is-ancestor", baseHead, branchHead]);
       if (!isAncestor.ok) {
         throw new Error(`branch is not ahead of ${spec.baseBranch}; use squash or merge strategy`);
       }
-      await gitOk(repo, ["update-ref", `refs/heads/${spec.baseBranch}`, branchHead]);
-      if (syncable) await this.materialize(repo, spec.baseBranch);
+      await this.publish(repo, baseRef, baseHead, branchHead);
       return { merged: true, strategy, dryRun: false, commit: branchHead, conflicts: [] };
     }
 
     // squash / merge: synthesize the commit in a detached temp worktree
     const tmp = mkdtempSync(join(tmpdir(), "fleetforge-merge-"));
     try {
-      const added = await git(repo, ["worktree", "add", "--detach", tmp, spec.baseBranch]);
+      const added = await git(repo, ["worktree", "add", "--detach", tmp, baseHead]);
       if (!added.ok) {
         throw new Error(`temp merge worktree failed: ${added.stderr.trim()}`);
       }
       try {
         let commitOid: string | null = null;
         if (strategy === "squash") {
-          const squash = await git(tmp, ["merge", "--squash", spec.branch]);
+          const squash = await git(tmp, ["merge", "--squash", branchHead]);
           if (!squash.ok) throw new Error(`squash failed: ${squash.stderr.trim()}`);
           const message = options.message ?? `fleet: merge ${spec.branch} (squash)`;
           const commit = await git(tmp, [
@@ -193,14 +193,13 @@ export class Reviewer {
           const message = options.message ?? `fleet: merge ${spec.branch}`;
           const merge = await git(tmp, [
             "-c", "user.name=fleet", "-c", "user.email=fleet@local",
-            "merge", "--no-ff", spec.branch, "-m", message,
+            "merge", "--no-ff", branchHead, "-m", message,
           ]);
           if (!merge.ok) throw new Error(`merge failed: ${merge.stderr.trim()}`);
           commitOid = (await gitOk(tmp, ["rev-parse", "HEAD"])).trim();
         }
         if (commitOid) {
-          await gitOk(repo, ["update-ref", `refs/heads/${spec.baseBranch}`, commitOid]);
-          if (syncable) await this.materialize(repo, spec.baseBranch);
+          await this.publish(repo, baseRef, baseHead, commitOid);
         }
         return { merged: true, strategy, dryRun: false, commit: commitOid, conflicts: [] };
       } finally {
@@ -211,20 +210,23 @@ export class Reviewer {
     }
   }
 
-  /**
-   * Merges move refs without touching checkouts. When the main repository sits
-   * cleanly on the base branch, the merged files are materialized there so
-   * operators see the result immediately; otherwise only the ref moves.
-   */
-  private async mainWorktreeSyncable(repo: string, baseBranch: string): Promise<boolean> {
-    const head = await git(repo, ["symbolic-ref", "--quiet", "HEAD"]);
-    if (!head.ok || head.stdout.trim() !== `refs/heads/${baseBranch}`) return false;
-    const status = await git(repo, ["status", "--porcelain"]);
-    return status.ok && status.stdout.trim().length === 0;
-  }
-
-  private async materialize(repo: string, baseBranch: string): Promise<void> {
-    await git(repo, ["checkout", "--quiet", baseBranch, "--", "."]);
+  private async publish(repo: string, baseRef: string, baseHead: string, target: string): Promise<void> {
+    const worktrees = await this.worktrees.list(repo, { all: true });
+    const checkout = worktrees.find((entry) => entry.branch === baseRef.slice("refs/heads/".length));
+    let result;
+    if (checkout) {
+      const status = await gitOk(checkout.path, ["status", "--porcelain"]);
+      if (status.trim()) throw new MergeConflictError("base worktree has uncommitted changes", []);
+      const head = await gitOk(checkout.path, ["symbolic-ref", "HEAD"]);
+      const current = await gitOk(checkout.path, ["rev-parse", "HEAD"]);
+      if (head.trim() !== baseRef || current.trim() !== baseHead) {
+        throw new MergeConflictError("base branch changed; preview the merge again", []);
+      }
+      result = await git(checkout.path, ["merge", "--ff-only", target]);
+    } else {
+      result = await git(repo, ["update-ref", baseRef, target, baseHead]);
+    }
+    if (!result.ok) throw new MergeConflictError(`could not publish merge: ${result.stderr.trim()}`, []);
   }
 
   /**

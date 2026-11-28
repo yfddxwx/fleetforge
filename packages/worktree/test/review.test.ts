@@ -79,7 +79,7 @@ describe("Reviewer diff", () => {
 });
 
 describe("Reviewer merge", () => {
-  it("fast-forwards the base without touching any checkout", async () => {
+  it("fast-forwards the clean base checkout", async () => {
     const t = await makeTaskBranch("task_m1", "ff case");
     writeFileSync(join(t.path, "ff.txt"), "ff\n");
     await commitAll(t.path, "feat: ff");
@@ -89,8 +89,52 @@ describe("Reviewer merge", () => {
     expect(result.merged).toBe(true);
     expect(result.commit).toBe(head);
     expect((await gitOk(repo, ["rev-parse", "main"])).trim()).toBe(head);
-    // main worktree file appears only after checkout state catches up; ref is the truth
+    expect(existsSync(join(repo, "ff.txt"))).toBe(true);
     expect((await gitOk(repo, ["log", "--oneline", "main"]))).toContain("feat: ff");
+  });
+
+  it("removes deleted files from the base checkout and leaves the index clean", async () => {
+    const task = await makeTaskBranch("task_delete", "delete a file");
+    await gitOk(task.path, ["rm", "base.txt"]);
+    await commitAll(task.path, "delete base.txt");
+
+    await reviewer.merge(spec(task.branch, task.path, "task_delete"), "ff", { dryRun: false });
+
+    expect(existsSync(join(repo, "base.txt"))).toBe(false);
+    expect((await gitOk(repo, ["status", "--porcelain"])).trim()).toBe("");
+  });
+
+  it("preserves local changes in a dirty base checkout", async () => {
+    const task = await makeTaskBranch("task_dirty_base", "dirty base");
+    writeFileSync(join(task.path, "base.txt"), "task change\n");
+    await commitAll(task.path, "change base.txt");
+    const before = await gitOk(repo, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repo, "base.txt"), "local change\n");
+
+    await expect(reviewer.merge(spec(task.branch, task.path, "task_dirty_base"), "ff", { dryRun: false }))
+      .rejects.toThrow(/uncommitted changes/);
+
+    expect(await gitOk(repo, ["rev-parse", "HEAD"])).toBe(before);
+    expect(await gitOk(repo, ["diff"])).toContain("+local change");
+  });
+
+  it("preserves the winning commit when two merges target the same base", async () => {
+    const first = await makeTaskBranch("task_first", "first result");
+    const second = await makeTaskBranch("task_second", "second result");
+    writeFileSync(join(first.path, "first.txt"), "first\n");
+    writeFileSync(join(second.path, "second.txt"), "second\n");
+    await commitAll(first.path, "first result");
+    await commitAll(second.path, "second result");
+    await gitOk(repo, ["checkout", "--detach"]);
+
+    const results = await Promise.allSettled([
+      reviewer.merge(spec(first.branch, first.path, "task_first"), "ff", { dryRun: false }),
+      reviewer.merge(spec(second.branch, second.path, "task_second"), "ff", { dryRun: false }),
+    ]);
+
+    const published = results.filter((result) => result.status === "fulfilled");
+    expect(published).toHaveLength(1);
+    expect((await gitOk(repo, ["rev-parse", "main"])).trim()).toBe(published[0]?.value.commit);
   });
 
   it("squash merges into a single commit", async () => {

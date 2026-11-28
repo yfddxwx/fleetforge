@@ -260,11 +260,19 @@ export class FleetServer {
       return result;
     });
 
-    this.app.get("/api/tasks/:id/events", async (request) => {
+    this.app.get("/api/tasks/:id/sessions", async (request) => {
+      const { id } = request.params as { id: string };
+      return { sessionIds: this.store.sessions.listByTask(id).map((session) => session.id) };
+    });
+
+    this.app.get("/api/tasks/:id/events", async (request, reply) => {
       const { id } = request.params as { id: string };
       const query = request.query as { sessionId?: string; after?: string; limit?: string };
       const after = Number(query.after ?? 0) || 0;
-      const limit = Math.min(Number(query.limit ?? 5000) || 5000, 20000);
+      const limit = Math.max(1, Math.min(Math.trunc(Number(query.limit) || 5000), 20000));
+      if (query.sessionId && this.store.sessions.get(query.sessionId)?.taskId !== id) {
+        return reply.code(404).send({ error: "session not found for task" });
+      }
       const events = query.sessionId
         ? this.store.events.listBySession(query.sessionId, after, limit)
         : this.store.events.listByTask(id, limit);
@@ -325,6 +333,9 @@ export class FleetServer {
         const { id } = request.params as { id: string };
         const task = this.requireReviewable(id, reply);
         if (!task) return reply;
+        if (task.status === "queued" || task.status === "running") {
+          return reply.code(409).send({ error: "task is still active" });
+        }
         const body = request.body ?? {};
         const dryRun = body.dryRun !== false; // default: dry-run (红线: merge must be previewable)
         const strategy = body.strategy ?? task.mergeStrategy;
@@ -359,15 +370,17 @@ export class FleetServer {
           return reply.send({ ...result, task: this.store.tasks.get(id) });
         } catch (error) {
           if (error instanceof MergeConflictError) {
-            this.store.tasks.update(id, { status: "conflict", error: error.message });
+            if (!dryRun && error.conflicts.length) {
+              this.store.tasks.update(id, { status: "conflict", error: error.message });
+            }
             return reply.code(409).send({
               error: error.message,
               conflicts: error.conflicts,
-              guidance: [
+              guidance: error.conflicts.length ? [
                 `1. cd ${task.worktreePath ?? "<worktree>"}`,
                 `2. git merge ${task.baseBranch}  # resolve conflicts in: ${error.conflicts.join(", ")}`,
                 "3. commit, then re-run merge with dryRun:false",
-              ],
+              ] : [],
             });
           }
           return reply.code(500).send({ error: error instanceof Error ? error.message : "merge failed" });
@@ -379,6 +392,9 @@ export class FleetServer {
       const { id } = request.params as { id: string };
       const task = this.store.tasks.get(id);
       if (!task) return reply.code(404).send({ error: "task not found" });
+      if (task.status === "queued" || task.status === "running") {
+        return reply.code(409).send({ error: "cancel the task before discarding its worktree" });
+      }
       if (!task.branch || !task.worktreePath) {
         this.store.tasks.update(id, { status: "cancelled", finishedAt: Date.now() });
         return reply.send({ task: this.store.tasks.get(id), removedWorktree: false, removedBranch: false, wasDirty: false });

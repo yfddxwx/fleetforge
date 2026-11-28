@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import process from "node:process";
 
 export interface SpawnedProcess {
@@ -97,6 +98,14 @@ export function isPidAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0);
+    if (process.platform === "linux") {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return stat[stat.lastIndexOf(")") + 2] !== "Z";
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      }
+    }
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { boardColumns, eventsForTask, useFleet, type TaskView } from "./store";
+import { boardColumns, eventsForTask, useFleet, type EventEnvelopeView, type TaskView } from "./store";
 import { describeEvent, formatUsd } from "./events-format";
 
 /// <reference types="vite/client" />
@@ -81,35 +81,41 @@ function useFleetConnection() {
 
     const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
     let socket: WebSocket | null = null;
-    try {
-      socket = new WebSocket(wsUrl);
-    } catch {
-      socket = null;
-    }
-    socket?.addEventListener("open", () => setConnected(true));
-    socket?.addEventListener("close", () => setConnected(false));
-    socket?.addEventListener("message", (raw) => {
-      const frame = JSON.parse((raw as MessageEvent).data as string) as {
-        type: string;
-        taskId?: string;
-        envelope?: { sessionId: string };
-        level?: "info" | "success" | "error";
-        text?: string;
-      };
-      if (frame.type === "event" && frame.envelope) {
-        const env = frame.envelope as unknown as Record<string, unknown>;
-        upsertEvent({ ...env, taskId: frame.taskId as string } as never);
-        void refresh();
-      } else if (frame.type === "notification" && frame.text) {
-        pushNotification(frame.level ?? "info", frame.text);
-      } else if (frame.type === "task") {
-        void refresh();
+    let reconnect: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => {
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch {
+        reconnect = setTimeout(connect, 2000);
+        return;
       }
-    });
+      socket.addEventListener("open", () => {
+        if (!cancelled) setConnected(true);
+      });
+      socket.addEventListener("close", () => {
+        if (cancelled) return;
+        setConnected(false);
+        reconnect = setTimeout(connect, 2000);
+      });
+      socket.addEventListener("message", (raw) => {
+        if (cancelled) return;
+        const frame = JSON.parse(raw.data as string) as
+          | { type: "event"; envelope: EventEnvelopeView }
+          | { type: "notification"; level: "info" | "success" | "error"; text: string }
+          | { type: "task" | "hello" | "pong" };
+        if (frame.type === "event") {
+          upsertEvent(frame.envelope);
+        } else if (frame.type === "notification") {
+          pushNotification(frame.level, frame.text);
+        }
+      });
+    };
+    connect();
 
     return () => {
       cancelled = true;
       clearInterval(poll);
+      clearTimeout(reconnect);
       socket?.close();
     };
   }, [setTasks, setAgents, upsertEvent, pushNotification, setConnected]);
@@ -313,22 +319,49 @@ function TaskDetail() {
   );
   const task = state.tasks.find((t) => t.id === selectedTaskId);
 
+  const connected = useFleet((s) => s.connected);
+  const replayCursors = useRef(new Map<string, number>());
+
   useEffect(() => {
-    if (!selectedTaskId) return;
     setTranscript([]);
     setDiff(null);
-    void (async () => {
-      const t = (await (await fetch(`${API}/api/tasks/${selectedTaskId}/transcript`)).json()) as { lines: Array<{ role: string; text: string }> };
-      setTranscript(t.lines);
-      // historical replay so the events tab shows finished sessions too
-      const history = (await (await fetch(`${API}/api/tasks/${selectedTaskId}/events`)).json()) as {
-        events: Array<{ sessionId: string }>;
-      };
-      for (const envelope of history.events as never[]) {
-        useFleet.getState().upsertEvent(envelope);
-      }
-    })();
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const taskUrl = `${API}/api/tasks/${selectedTaskId}`;
+    const read = async <T,>(path: string): Promise<T> => {
+      const response = await fetch(taskUrl + path, options);
+      if (!response.ok) throw new Error(`request failed (${response.status})`);
+      return response.json() as Promise<T>;
+    };
+
+    void read<{ lines: Array<{ role: string; text: string }> }>("/transcript")
+      .then(({ lines }) => {
+        if (!controller.signal.aborted) setTranscript(lines);
+      }).catch(() => { /* Try again on reconnect or task selection. */ });
+
+    void (async () => {
+      const { sessionIds } = await read<{ sessionIds: string[] }>("/sessions");
+      for (const sessionId of sessionIds) {
+        let after = replayCursors.current.get(sessionId) ?? 0;
+        const limit = 500;
+        while (!controller.signal.aborted) {
+          const query = new URLSearchParams({ sessionId, after: String(after), limit: String(limit) });
+          const { events } = await read<{ events: EventEnvelopeView[] }>(`/events?${query}`);
+          if (controller.signal.aborted) return;
+          for (const event of events) useFleet.getState().upsertEvent(event);
+          after = events.at(-1)?.seq ?? after;
+          replayCursors.current.set(sessionId, after);
+          if (events.length < limit) break;
+        }
+      }
+    })().catch(() => { /* Try again on reconnect or task selection. */ });
+
+    return () => controller.abort();
+  }, [selectedTaskId, connected]);
 
   useEffect(() => {
     if (!selectedTaskId || tab !== "diff" || !task?.branch) return;
